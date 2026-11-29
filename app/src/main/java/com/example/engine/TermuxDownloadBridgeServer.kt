@@ -314,6 +314,8 @@ class TermuxDownloadBridgeServer(
             val bodyText = bodyBytes.toString(Charsets.UTF_8)
             if (bodyText.isNotBlank()) {
                 val json = JSONObject(bodyText)
+                val rawPct = json.optDouble("percent", 0.0)
+                val safePct = if (rawPct.isFinite()) rawPct.toFloat().coerceIn(0f, 100f) else 0f
                 val progress = ActiveDownloadProgress(
                     taskId = job.taskId,
                     title = job.title,
@@ -321,7 +323,7 @@ class TermuxDownloadBridgeServer(
                     mode = job.mode,
                     resolutionLabel = job.resolutionLabel,
                     stage = json.optString("stage", "Downloading").ifBlank { "Downloading" },
-                    progressPercent = json.optDouble("percent", 0.0).toFloat().coerceIn(0f, 100f),
+                    progressPercent = safePct,
                     downloadedBytes = json.optLong("downloaded_bytes", 0L).coerceAtLeast(0L),
                     totalBytes = json.optLong("total_bytes", 0L).coerceAtLeast(0L),
                     speedBytesPerSec = json.optLong("speed_bps", 0L).coerceAtLeast(0L),
@@ -406,7 +408,8 @@ class TermuxDownloadBridgeServer(
                     if (force || now - lastProgressEmitMs >= 250L || (declaredTotalHint > 0L && totalRead == declaredTotalHint)) {
                         lastProgressEmitMs = now
                         val pct = if (knownTotal > 0L) {
-                            ((totalRead.toDouble() / knownTotal.toDouble()) * 100.0).toFloat().coerceIn(0f, 100f)
+                            val raw = (totalRead.toDouble() / knownTotal.toDouble()) * 100.0
+                            if (raw.isFinite()) raw.toFloat().coerceIn(0f, 100f) else 0f
                         } else 99.5f
                         job.onProgress(
                             ActiveDownloadProgress(

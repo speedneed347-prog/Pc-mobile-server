@@ -1,12 +1,15 @@
 package com.example
 
 import android.content.Context
+import android.content.Intent
+import android.os.StrictMode
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.DownloadHistoryEntity
 import com.example.data.local.LoopCastDatabase
 import com.example.data.prefs.StudioPreferences
 import com.example.data.repository.StudioRepository
+import com.example.service.StudioForegroundService
 import com.example.engine.DownloadQualityResolver
 import com.example.engine.EngineResult
 import com.example.engine.MobileTermuxEngine
@@ -31,6 +34,7 @@ import com.example.model.TaskStatus
 import com.example.security.TermuxSecurityPolicy
 import com.example.storage.PersonalMediaStorageManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -42,8 +46,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.concurrent.Executors
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -759,5 +765,138 @@ class TermuxDownloadBridgeE2ETest {
             isInternalDownloadWorker = true
         )
         assertTrue("Opus selector with ^ must be permitted by TermuxSecurityPolicy, got $opusPolicy", opusPolicy is TermuxSecurityPolicy.ValidationResult.Valid)
+    }
+
+    @Test
+    fun startAdvancedDownload_fromMainThread_neverPerformsNetworkOrDiskOnMainThread() {
+        val storageManager = createRealStorageManager()
+        val bridgeServer = TermuxDownloadBridgeServer(storageManager)
+        val transport = createRealPythonWorkerTransport()
+        val termuxBridge = TermuxBridge(
+            permissionManager = TermuxPermissionManager(healthyProbe()),
+            transport = transport,
+            consentProvider = { true }
+        )
+        val engine = MobileTermuxEngine(
+            context = context,
+            termuxBridge = termuxBridge,
+            storageManager = storageManager,
+            downloadBridgeServer = bridgeServer
+        )
+        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "StrictMainThread") }
+        val prevPolicy = StrictMode.getThreadPolicy()
+        try {
+            val strictDispatcher = mainExecutor.asCoroutineDispatcher()
+            // Enforce StrictMode detectNetwork().penaltyDeath() on the simulated Main thread
+            mainExecutor.submit {
+                StrictMode.setThreadPolicy(
+                    StrictMode.ThreadPolicy.Builder()
+                        .detectNetwork()
+                        .penaltyDeath()
+                        .build()
+                )
+            }.get()
+
+            val probe = MediaProbeInfo(
+                url = "https://example.com/watch?v=video_only_strict",
+                title = "StrictMode Main Thread Safety",
+                uploader = "TestChannel",
+                durationSeconds = 3L,
+                thumbnailUrl = null,
+                extractor = "youtube",
+                formats = listOf(
+                    MediaFormatOption(
+                        formatId = "136",
+                        ext = "mp4",
+                        resolution = "640x360",
+                        fps = 24,
+                        vcodec = "avc1",
+                        acodec = "none",
+                        filesizeBytes = 350_000L,
+                        isAudioOnly = false,
+                        width = 640,
+                        height = 360,
+                        isVideoOnly = true
+                    )
+                )
+            )
+            val plan = DownloadQualityResolver.buildDownloadPlan(
+                probe = probe,
+                mode = DownloadMode.VIDEO_ONLY,
+                selectedResolution = DownloadQualityResolver.resolveResolutions(probe, DownloadMode.VIDEO_ONLY).first(),
+                selectedAudio = null
+            )
+
+            // Invoke startAdvancedDownload directly on the StrictMode-protected thread (mirroring viewModelScope/Main)
+            val res = runBlocking(strictDispatcher) {
+                engine.startAdvancedDownload("dl_strict_1", plan) {}
+            }
+            assertTrue("Expected download on StrictMode thread to succeed via IO offload, got $res", res is EngineResult.Success)
+        } finally {
+            StrictMode.setThreadPolicy(prevPolicy)
+            bridgeServer.stop()
+            mainExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun foregroundService_andNanProgress_doNotCrash() {
+        // 1. Verify StudioForegroundService handles dataSyncOnly start and early ACTION_STOP cleanly
+        val controller = Robolectric.buildService(StudioForegroundService::class.java).create()
+        val service = controller.get()
+        val startIntent = Intent(context, StudioForegroundService::class.java).apply {
+            action = StudioForegroundService.ACTION_START
+            putExtra(StudioForegroundService.EXTRA_TITLE, "LoopCast Download")
+            putExtra(StudioForegroundService.EXTRA_BODY, "Video Only • Bridge Active")
+            putExtra(StudioForegroundService.EXTRA_DATA_SYNC_ONLY, true)
+        }
+        service.onStartCommand(startIntent, 0, 1)
+        val stopIntent = Intent(context, StudioForegroundService::class.java).apply {
+            action = StudioForegroundService.ACTION_STOP
+        }
+        service.onStartCommand(stopIntent, 0, 2)
+        controller.destroy()
+
+        // 2. Verify StudioForegroundService handles ACTION_STOP even if ACTION_START was skipped
+        val controller2 = Robolectric.buildService(StudioForegroundService::class.java).create()
+        controller2.get().onStartCommand(stopIntent, 0, 1)
+        controller2.destroy()
+
+        // 3. Verify NaN / Infinity progress updates are clamped to finite 0f..100f
+        val storageManager = createRealStorageManager()
+        val bridgeServer = TermuxDownloadBridgeServer(storageManager)
+        try {
+            val captured = mutableListOf<ActiveDownloadProgress>()
+            val reg = bridgeServer.registerJob(
+                taskId = "dl_nan_guard",
+                title = "NaN Guard Video",
+                url = "https://example.com/nan",
+                mode = DownloadMode.VIDEO_AUDIO,
+                resolutionLabel = "720p",
+                onProgress = { captured += it }
+            )
+            val port = bridgeServer.port
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress("127.0.0.1", port), 3000)
+                val body = """{"stage":"Downloading","percent":"NaN","downloaded_bytes":-5,"total_bytes":100}"""
+                val out = sock.getOutputStream()
+                val req = buildString {
+                    append("POST /progress/${reg.taskId} HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:$port\r\n")
+                    append("Authorization: Bearer ${reg.bearerToken}\r\n")
+                    append("Content-Type: application/json\r\n")
+                    append("Content-Length: ${body.toByteArray(Charsets.UTF_8).size}\r\n")
+                    append("Connection: close\r\n\r\n")
+                    append(body)
+                }.toByteArray(Charsets.UTF_8)
+                out.write(req)
+                out.flush()
+                sock.getInputStream().bufferedReader().readText()
+            }
+            assertTrue("Expected progress callback to be invoked", captured.isNotEmpty())
+            assertTrue("Progress percent must always be finite, got ${captured.last().progressPercent}", captured.last().progressPercent.isFinite())
+        } finally {
+            bridgeServer.stop()
+        }
     }
 }

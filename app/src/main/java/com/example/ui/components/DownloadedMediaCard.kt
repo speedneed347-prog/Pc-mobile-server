@@ -79,7 +79,7 @@ fun DownloadedMediaCard(
     val isPlayable = entry.status == "COMPLETED" &&
         entry.outputPath.isNotBlank() &&
         !entry.outputPath.startsWith("pc://") &&
-        File(entry.outputPath).exists()
+        runCatching { File(entry.outputPath).exists() }.getOrDefault(false)
 
     var showMenu by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
@@ -119,7 +119,8 @@ fun DownloadedMediaCard(
     }
 
     val resumeFraction = if (entry.durationSeconds > 0L && entry.lastPlaybackPositionMs > 0L) {
-        (entry.lastPlaybackPositionMs.toFloat() / (entry.durationSeconds * 1000f)).coerceIn(0f, 1f)
+        val raw = entry.lastPlaybackPositionMs.toFloat() / (entry.durationSeconds * 1000f)
+        if (raw.isFinite()) raw.coerceIn(0f, 1f) else 0f
     } else 0f
 
     Surface(

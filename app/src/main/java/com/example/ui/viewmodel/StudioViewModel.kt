@@ -64,6 +64,7 @@ import com.example.security.InputValidator
 import com.example.service.ScheduledTaskWorker
 import com.example.service.StudioForegroundService
 import com.example.storage.MediaExportManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -1047,16 +1048,25 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             _isProbingUrl.value = true
             _probedDownload.value = null
-            when (val res = activeEngine().probeDownloadUrl(url.trim())) {
-                is EngineResult.Success -> {
-                    _probedDownload.value = res.data
-                    showBanner("Extracted ${res.data.formats.size} format(s) for '${res.data.title}'.")
+            try {
+                when (val res = activeEngine().probeDownloadUrl(url.trim())) {
+                    is EngineResult.Success -> {
+                        _probedDownload.value = res.data
+                        showBanner("Extracted ${res.data.formats.size} format(s) for '${res.data.title}'.")
+                    }
+                    is EngineResult.Failure -> {
+                        showBanner(res.reason, isError = true, troubleshooting = res.troubleshooting)
+                    }
                 }
-                is EngineResult.Failure -> {
-                    showBanner(res.reason, isError = true, troubleshooting = res.troubleshooting)
-                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val msg = "Metadata probe failed (${t::class.java.simpleName}): ${t.message ?: "Unexpected error"}"
+                runCatching { repository.log("Downloader", "ERROR", "$msg\n${t.stackTraceToString()}") }
+                showBanner(msg, isError = true)
+            } finally {
+                _isProbingUrl.value = false
             }
-            _isProbingUrl.value = false
         }
     }
 
@@ -1126,7 +1136,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     resolution = plan.resolutionLabel,
                     formatExt = plan.targetExtension
                 )
-                if (existing != null && File(existing.outputPath).exists()) {
+                val existsOnDisk = if (existing != null && existing.outputPath.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { File(existing.outputPath).exists() }.getOrDefault(false)
+                    }
+                } else {
+                    false
+                }
+                if (existing != null && existsOnDisk) {
                     _pendingDuplicatePlan.value = plan to existing
                     return@launch
                 }
@@ -1166,121 +1183,158 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         )
         _activeDownloads.update { it + (taskId to initialProgress) }
 
-        repository.upsertTask(
-            StudioTaskEntity(
-                taskId = taskId,
-                engineDevice = opMode.name,
-                taskType = TaskType.DOWNLOAD.name,
-                status = TaskStatus.RUNNING.name,
-                title = "${plan.title} (${plan.resolutionLabel})"
+        try {
+            repository.upsertTask(
+                StudioTaskEntity(
+                    taskId = taskId,
+                    engineDevice = opMode.name,
+                    taskType = TaskType.DOWNLOAD.name,
+                    status = TaskStatus.RUNNING.name,
+                    title = "${plan.title} (${plan.resolutionLabel})"
+                )
             )
-        )
-        repository.saveDownloadHistory(
-            DownloadHistoryEntity(
-                downloadId = taskId,
-                url = plan.url,
-                title = plan.title,
-                formatId = plan.ytDlpFormatSelector,
-                audioOnly = isAudioOnly,
-                outputPath = "",
-                engineDevice = opMode.name,
-                status = TaskStatus.RUNNING.name,
-                fileSizeBytes = plan.expectedSizeBytes ?: 0L,
-                errorMessage = null,
-                createdAt = now,
-                videoId = plan.videoId,
-                channelName = plan.channelName,
-                thumbnailUrl = plan.thumbnailUrl,
-                downloadMode = plan.mode.name,
-                resolution = plan.resolutionLabel,
-                formatExt = plan.targetExtension,
-                durationSeconds = plan.durationSeconds,
-                lastPlaybackPositionMs = 0L,
-                sha256Checksum = null,
-                isVerifiedPlayable = false
+            repository.saveDownloadHistory(
+                DownloadHistoryEntity(
+                    downloadId = taskId,
+                    url = plan.url,
+                    title = plan.title,
+                    formatId = plan.ytDlpFormatSelector,
+                    audioOnly = isAudioOnly,
+                    outputPath = "",
+                    engineDevice = opMode.name,
+                    status = TaskStatus.RUNNING.name,
+                    fileSizeBytes = plan.expectedSizeBytes ?: 0L,
+                    errorMessage = null,
+                    createdAt = now,
+                    videoId = plan.videoId,
+                    channelName = plan.channelName,
+                    thumbnailUrl = plan.thumbnailUrl,
+                    downloadMode = plan.mode.name,
+                    resolution = plan.resolutionLabel,
+                    formatExt = plan.targetExtension,
+                    durationSeconds = plan.durationSeconds,
+                    lastPlaybackPositionMs = 0L,
+                    sha256Checksum = null,
+                    isVerifiedPlayable = false
+                )
             )
-        )
 
-        if (opMode == OperatingMode.MOBILE_ONLY) {
-            runCatching {
+            if (opMode == OperatingMode.MOBILE_ONLY) {
                 StudioForegroundService.start(
                     appContext,
                     title = "LoopCast Download: ${plan.title.take(36)}",
                     body = "${plan.mode.shortLabel} • ${plan.resolutionLabel} • Bridge Active",
-                    includeMic = false
+                    includeMic = false,
+                    dataSyncOnly = true
                 )
             }
-        }
 
-        val result = try {
-            activeEngine().startAdvancedDownload(
-                taskId = taskId,
-                plan = plan,
-                onProgress = { progress ->
-                    _activeDownloads.update { map ->
-                        if (map.containsKey(taskId)) map + (taskId to progress) else map
+            val result = try {
+                activeEngine().startAdvancedDownload(
+                    taskId = taskId,
+                    plan = plan,
+                    onProgress = { progress ->
+                        _activeDownloads.update { map ->
+                            if (map.containsKey(taskId)) map + (taskId to progress) else map
+                        }
                     }
+                )
+            } finally {
+                _activeDownloads.update { it - taskId }
+                if (opMode == OperatingMode.MOBILE_ONLY &&
+                    _activeDownloads.value.isEmpty() &&
+                    !mobileTelemetry.value.isLive &&
+                    !mobileTelemetry.value.isRecording
+                ) {
+                    StudioForegroundService.stop(appContext)
                 }
-            )
-        } finally {
-            _activeDownloads.update { it - taskId }
-            if (opMode == OperatingMode.MOBILE_ONLY &&
-                _activeDownloads.value.isEmpty() &&
-                !mobileTelemetry.value.isLive &&
-                !mobileTelemetry.value.isRecording
-            ) {
-                StudioForegroundService.stop(appContext)
             }
-        }
-        refreshLibraryStorageStats()
+            refreshLibraryStorageStats()
 
-        when (result) {
-            is EngineResult.Success -> {
-                val done = result.data
-                val finalStatus = if (opMode == OperatingMode.MOBILE_ONLY && done.isVerifiedPlayable) {
-                    TaskStatus.COMPLETED.name
-                } else if (opMode == OperatingMode.MOBILE_PLUS_PC) {
-                    TaskStatus.RUNNING.name
-                } else {
-                    TaskStatus.FAILED.name
-                }
-                repository.updateTaskState(
-                    taskId,
-                    finalStatus,
-                    if (finalStatus == TaskStatus.COMPLETED.name) 1f else 0.1f,
-                    null
-                )
-                repository.saveDownloadHistory(
-                    DownloadHistoryEntity(
-                        downloadId = taskId,
-                        url = plan.url,
-                        title = plan.title,
-                        formatId = plan.ytDlpFormatSelector,
-                        audioOnly = isAudioOnly,
-                        outputPath = done.localFilePath,
-                        engineDevice = opMode.name,
-                        status = finalStatus,
-                        fileSizeBytes = done.fileSizeBytes,
-                        errorMessage = null,
-                        createdAt = now,
-                        videoId = plan.videoId,
-                        channelName = plan.channelName,
-                        thumbnailUrl = plan.thumbnailUrl,
-                        downloadMode = plan.mode.name,
-                        resolution = done.resolutionLabel,
-                        formatExt = done.formatExt,
-                        durationSeconds = done.durationSeconds,
-                        lastPlaybackPositionMs = 0L,
-                        sha256Checksum = done.sha256Checksum,
-                        isVerifiedPlayable = done.isVerifiedPlayable
+            when (result) {
+                is EngineResult.Success -> {
+                    val done = result.data
+                    val finalStatus = if (opMode == OperatingMode.MOBILE_ONLY && done.isVerifiedPlayable) {
+                        TaskStatus.COMPLETED.name
+                    } else if (opMode == OperatingMode.MOBILE_PLUS_PC) {
+                        TaskStatus.RUNNING.name
+                    } else {
+                        TaskStatus.FAILED.name
+                    }
+                    repository.updateTaskState(
+                        taskId,
+                        finalStatus,
+                        if (finalStatus == TaskStatus.COMPLETED.name) 1f else 0.1f,
+                        null
                     )
-                )
-                showBanner(result.message.ifBlank { "Saved '${plan.title}' to LoopCast Personal Media Library." })
+                    repository.saveDownloadHistory(
+                        DownloadHistoryEntity(
+                            downloadId = taskId,
+                            url = plan.url,
+                            title = plan.title,
+                            formatId = plan.ytDlpFormatSelector,
+                            audioOnly = isAudioOnly,
+                            outputPath = done.localFilePath,
+                            engineDevice = opMode.name,
+                            status = finalStatus,
+                            fileSizeBytes = done.fileSizeBytes,
+                            errorMessage = null,
+                            createdAt = now,
+                            videoId = plan.videoId,
+                            channelName = plan.channelName,
+                            thumbnailUrl = plan.thumbnailUrl,
+                            downloadMode = plan.mode.name,
+                            resolution = done.resolutionLabel,
+                            formatExt = done.formatExt,
+                            durationSeconds = done.durationSeconds,
+                            lastPlaybackPositionMs = 0L,
+                            sha256Checksum = done.sha256Checksum,
+                            isVerifiedPlayable = done.isVerifiedPlayable
+                        )
+                    )
+                    showBanner(result.message.ifBlank { "Saved '${plan.title}' to LoopCast Personal Media Library." })
+                }
+                is EngineResult.Failure -> {
+                    val cancelled = result.reason.contains("cancelled", ignoreCase = true)
+                    val finalStatus = if (cancelled) TaskStatus.CANCELLED.name else TaskStatus.FAILED.name
+                    repository.updateTaskState(taskId, finalStatus, 0f, result.reason)
+                    repository.saveDownloadHistory(
+                        DownloadHistoryEntity(
+                            downloadId = taskId,
+                            url = plan.url,
+                            title = plan.title,
+                            formatId = plan.ytDlpFormatSelector,
+                            audioOnly = isAudioOnly,
+                            outputPath = "",
+                            engineDevice = opMode.name,
+                            status = finalStatus,
+                            fileSizeBytes = 0L,
+                            errorMessage = result.reason,
+                            createdAt = now,
+                            videoId = plan.videoId,
+                            channelName = plan.channelName,
+                            thumbnailUrl = plan.thumbnailUrl,
+                            downloadMode = plan.mode.name,
+                            resolution = plan.resolutionLabel,
+                            formatExt = plan.targetExtension,
+                            durationSeconds = plan.durationSeconds,
+                            lastPlaybackPositionMs = 0L,
+                            sha256Checksum = null,
+                            isVerifiedPlayable = false
+                        )
+                    )
+                    showBanner(result.reason, isError = !cancelled, troubleshooting = result.troubleshooting)
+                }
             }
-            is EngineResult.Failure -> {
-                val cancelled = result.reason.contains("cancelled", ignoreCase = true)
-                val finalStatus = if (cancelled) TaskStatus.CANCELLED.name else TaskStatus.FAILED.name
-                repository.updateTaskState(taskId, finalStatus, 0f, result.reason)
+        } catch (ce: CancellationException) {
+            _activeDownloads.update { it - taskId }
+            throw ce
+        } catch (t: Throwable) {
+            _activeDownloads.update { it - taskId }
+            val errMsg = "Download failed (${t::class.java.simpleName}): ${t.message ?: "Unexpected error"}"
+            runCatching {
+                repository.log("Downloader", "ERROR", "$errMsg\n${t.stackTraceToString()}")
+                repository.updateTaskState(taskId, TaskStatus.FAILED.name, 0f, errMsg)
                 repository.saveDownloadHistory(
                     DownloadHistoryEntity(
                         downloadId = taskId,
@@ -1290,9 +1344,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         audioOnly = isAudioOnly,
                         outputPath = "",
                         engineDevice = opMode.name,
-                        status = finalStatus,
+                        status = TaskStatus.FAILED.name,
                         fileSizeBytes = 0L,
-                        errorMessage = result.reason,
+                        errorMessage = errMsg,
                         createdAt = now,
                         videoId = plan.videoId,
                         channelName = plan.channelName,
@@ -1306,8 +1360,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         isVerifiedPlayable = false
                     )
                 )
-                showBanner(result.reason, isError = !cancelled, troubleshooting = result.troubleshooting)
             }
+            showBanner(
+                text = errMsg,
+                isError = true,
+                troubleshooting = "Open Engine Logs for details and verify Termux configuration."
+            )
         }
     }
 

@@ -699,6 +699,9 @@ private fun ActiveDownloadProgressCard(
             .testTag("active_download_card_${progress.taskId}")
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val safePct = if (progress.progressPercent.isFinite()) {
+                progress.progressPercent.coerceIn(0f, 100f)
+            } else 0f
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -718,15 +721,15 @@ private fun ActiveDownloadProgressCard(
                     )
                 }
                 Text(
-                    text = String.format(Locale.US, "%.0f%%", progress.progressPercent),
+                    text = String.format(Locale.US, "%.0f%%", safePct),
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                     color = SignalAmber
                 )
             }
 
-            if (progress.progressPercent > 0f) {
+            if (safePct > 0f) {
                 LinearProgressIndicator(
-                    progress = { (progress.progressPercent / 100f).coerceIn(0f, 1f) },
+                    progress = { (safePct / 100f).coerceIn(0f, 1f) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(6.dp)

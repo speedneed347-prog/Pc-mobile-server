@@ -27,6 +27,8 @@ import com.example.R
 class StudioForegroundService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile
+    private var isForegroundStarted: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -37,8 +39,22 @@ class StudioForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            if (!isForegroundStarted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                // Satisfy startForegroundService() contract briefly if ACTION_STOP arrived before ACTION_START completed.
+                runCatching {
+                    val tempNotification = buildNotification("LoopCast Studio", "Stopping background task...")
+                    val tempType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                    } else 0
+                    ServiceCompat.startForeground(this, NOTIFICATION_ID, tempNotification, tempType)
+                    isForegroundStarted = true
+                }
+            }
             releaseWakeLock()
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            runCatching {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            }
+            isForegroundStarted = false
             stopSelf()
             return START_NOT_STICKY
         }
@@ -46,37 +62,54 @@ class StudioForegroundService : Service() {
         val statusTitle = intent?.getStringExtra(EXTRA_TITLE) ?: "LoopCast Studio Active"
         val statusBody = intent?.getStringExtra(EXTRA_BODY) ?: "Processing media pipeline in foreground"
         val includeMic = intent?.getBooleanExtra(EXTRA_INCLUDE_MIC, false) ?: false
+        val dataSyncOnly = intent?.getBooleanExtra(EXTRA_DATA_SYNC_ONLY, false) ?: false
 
         val notification = buildNotification(statusTitle, statusBody)
         var serviceType = 0
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+            serviceType = if (dataSyncOnly) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
             val hasMicPerm = ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
-            if (includeMic && hasMicPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (!dataSyncOnly && includeMic && hasMicPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 serviceType = serviceType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             }
         }
 
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
-        acquireWakeLock()
-        return START_STICKY
+        val started = runCatching {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
+            isForegroundStarted = true
+            acquireWakeLock()
+            true
+        }.getOrElse {
+            isForegroundStarted = false
+            releaseWakeLock()
+            stopSelf()
+            false
+        }
+        return if (started) START_STICKY else START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        isForegroundStarted = false
         releaseWakeLock()
         super.onDestroy()
     }
 
     private fun acquireWakeLock() {
         if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LoopCastStudio::EngineWakeLock").apply {
-            setReferenceCounted(false)
-            acquire(4 * 60 * 60 * 1000L) // 4-hour safety timeout
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LoopCastStudio::EngineWakeLock").apply {
+                setReferenceCounted(false)
+                acquire(4 * 60 * 60 * 1000L) // 4-hour safety timeout
+            }
         }
     }
 
@@ -89,15 +122,17 @@ class StudioForegroundService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.fgs_channel_name),
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = getString(R.string.fgs_channel_desc)
+            runCatching {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    getString(R.string.fgs_channel_name),
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = getString(R.string.fgs_channel_desc)
+                }
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.createNotificationChannel(channel)
             }
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(channel)
         }
     }
 
@@ -115,7 +150,7 @@ class StudioForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_studio_notification)
             .setContentTitle(title)
             .setContentText(body)
             .setOngoing(true)
@@ -132,22 +167,30 @@ class StudioForegroundService : Service() {
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_BODY = "extra_body"
         const val EXTRA_INCLUDE_MIC = "extra_include_mic"
+        const val EXTRA_DATA_SYNC_ONLY = "extra_data_sync_only"
 
-        fun start(context: Context, title: String, body: String, includeMic: Boolean = false) {
+        fun start(
+            context: Context,
+            title: String,
+            body: String,
+            includeMic: Boolean = false,
+            dataSyncOnly: Boolean = false
+        ) {
             val intent = Intent(context, StudioForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_BODY, body)
                 putExtra(EXTRA_INCLUDE_MIC, includeMic)
+                putExtra(EXTRA_DATA_SYNC_ONLY, dataSyncOnly)
             }
-            ContextCompat.startForegroundService(context, intent)
+            runCatching {
+                ContextCompat.startForegroundService(context, intent)
+            }
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, StudioForegroundService::class.java).apply {
-                action = ACTION_STOP
-            }
-            runCatching { context.startService(intent) }
+            val intent = Intent(context, StudioForegroundService::class.java)
+            runCatching { context.stopService(intent) }
         }
     }
 }
