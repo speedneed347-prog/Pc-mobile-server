@@ -254,6 +254,12 @@ class AndroidTermuxCommandTransport(private val context: Context) : TermuxComman
                 combined.contains("permission") && combined.contains("run_command") ->
                     TermuxErrorCode.RUN_COMMAND_PERMISSION_MISSING to
                         "Grant 'Run commands in Termux environment' in Android App Info -> Permissions -> Additional permissions."
+                combined.contains("mediacodec") || combined.contains("cannot create mediacodec") ->
+                    TermuxErrorCode.COMMAND_EXECUTION_FAILED to
+                        "Hardware MediaCodec encoder failed inside Termux CLI. LoopCast will fall back to Software (libx264), or switch Video Encoder to Software in Stream Profile."
+                combined.contains("permission denied") ->
+                    TermuxErrorCode.COMMAND_EXECUTION_FAILED to
+                        "FFmpeg could not open the input path in Termux. LoopCast now stages media directly into Termux's workspace (~loopcast/media) — tap Refresh/Re-import if the file was moved."
                 !internalOk ->
                     TermuxErrorCode.TERMUX_SERVICE_UNAVAILABLE to
                         "Verify Termux v0.118+ from F-Droid is installed, open Termux once, and ensure the requested executable exists."
@@ -716,6 +722,211 @@ class TermuxBridge(
             description = "Download media via Termux yt-dlp and transfer to LoopCast Personal Media Library",
             timeoutMs = timeoutMs
         )
+    }
+
+    /**
+     * Stages a LoopCast-owned media file or playlist manifest into Termux's private writable
+     * `~/loopcast/media/` workspace over the authenticated 127.0.0.1 loopback bridge.
+     *
+     * Avoids Android 11+ Scoped Storage EACCES (`Permission denied`) when Termux FFmpeg reads
+     * SAF-imported files, `filesDir/loopcast_personal_library` downloads, or `.ffconcat` playlists,
+     * without requiring extra Android storage permissions.
+     */
+    suspend fun stageMediaToTermux(
+        registration: OutboundMediaRegistration,
+        timeoutMs: Long = 180_000L
+    ): TermuxCommandOutput {
+        val preflightError = checkOperationalPrerequisites()
+        if (preflightError != null) return preflightError
+
+        val consent = consentProvider()
+        if (!consent) {
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.USER_CONSENT_REQUIRED,
+                errorMessage = "Explicit user consent is required before staging media into Termux.",
+                recoveryAction = "Enable 'Authorize Termux Command Execution' in Mobile Processing Engine Setup."
+            )
+        }
+
+        if (verifiedBinaries[TermuxConstants.PYTHON_PATH] != true) {
+            val check = checkExecutablePathExists(TermuxConstants.PYTHON_PATH, consent)
+            if (!check.first) return check.second
+            verifiedBinaries[TermuxConstants.PYTHON_PATH] = true
+        }
+
+        val safeDestName = registration.targetFileName
+            .replace(Regex("[^A-Za-z0-9._()-]"), "_")
+            .replace("..", "_")
+            .take(180)
+            .ifBlank { "staged_media.mp4" }
+
+        val stagerArgs = listOf(
+            "-c",
+            STATIC_MEDIA_STAGE_WORKER_PY,
+            registration.bridgeBaseUrl,
+            registration.bearerToken,
+            registration.mediaKey,
+            safeDestName,
+            registration.expectedSizeBytes.toString()
+        )
+
+        val policy = TermuxSecurityPolicy.validateApprovedCommand(
+            executablePath = TermuxConstants.PYTHON_PATH,
+            arguments = stagerArgs,
+            workDir = TermuxConstants.LOOPCAST_MEDIA_DIR,
+            userConsentGranted = consent,
+            isInternalMediaStager = true
+        )
+        if (policy is TermuxSecurityPolicy.ValidationResult.Rejected) {
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.COMMAND_EXECUTION_FAILED,
+                errorMessage = policy.reason
+            )
+        }
+
+        return transport.execute(
+            executablePath = TermuxConstants.PYTHON_PATH,
+            arguments = stagerArgs,
+            workDir = TermuxConstants.LOOPCAST_MEDIA_DIR,
+            background = true,
+            label = "Stage Media for Termux",
+            description = "Transfer media file to Termux ~/loopcast/media workspace",
+            timeoutMs = timeoutMs
+        )
+    }
+
+    /**
+     * Launches a continuous Termux FFmpeg live stream in a detached session (`start_new_session=True`),
+     * verifies startup health for ~2.2 seconds, and returns immediately once FFmpeg is actively
+     * streaming (or returns FFmpeg's real stderr if startup fails) so `RUN_COMMAND` never times out.
+     */
+    suspend fun launchDetachedStream(
+        taskId: String,
+        ffmpegArgsWithoutBinary: List<String>,
+        timeoutMs: Long = 20_000L
+    ): TermuxCommandOutput {
+        val preflightError = checkOperationalPrerequisites()
+        if (preflightError != null) return preflightError
+
+        val consent = consentProvider()
+        if (!consent) {
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.USER_CONSENT_REQUIRED,
+                errorMessage = "Explicit user consent is required before starting a Termux live stream.",
+                recoveryAction = "Enable 'Authorize Termux Command Execution' in Mobile Processing Engine Setup."
+            )
+        }
+
+        for (bin in listOf(TermuxConstants.PYTHON_PATH, TermuxConstants.FFMPEG_PATH)) {
+            if (verifiedBinaries[bin] != true) {
+                val check = checkExecutablePathExists(bin, consent)
+                if (!check.first) return check.second
+                verifiedBinaries[bin] = true
+            }
+        }
+
+        val safeTaskId = TermuxDownloadBridgeServer.sanitizeTaskId(taskId)
+        val launcherArgs = listOf(
+            "-c",
+            STATIC_STREAM_LAUNCHER_PY,
+            safeTaskId,
+            TermuxConstants.FFMPEG_PATH
+        ) + ffmpegArgsWithoutBinary
+
+        val policy = TermuxSecurityPolicy.validateApprovedCommand(
+            executablePath = TermuxConstants.PYTHON_PATH,
+            arguments = launcherArgs,
+            workDir = TermuxConstants.LOOPCAST_ROOT_DIR,
+            userConsentGranted = consent,
+            isInternalStreamLauncher = true
+        )
+        if (policy is TermuxSecurityPolicy.ValidationResult.Rejected) {
+            return TermuxCommandOutput(
+                executed = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                errorCode = TermuxErrorCode.COMMAND_EXECUTION_FAILED,
+                errorMessage = policy.reason
+            )
+        }
+
+        return transport.execute(
+            executablePath = TermuxConstants.PYTHON_PATH,
+            arguments = launcherArgs,
+            workDir = TermuxConstants.LOOPCAST_ROOT_DIR,
+            background = true,
+            label = "LoopCast Live Stream",
+            description = "Start detached FFmpeg RTMP/RTMPS broadcast pipeline",
+            timeoutMs = timeoutMs
+        )
+    }
+
+    /**
+     * Gracefully stops the detached LoopCast FFmpeg stream tracked in `~/loopcast/active_stream.pid`,
+     * falling back to `pkill -INT ffmpeg` if Python or the PID file is unavailable.
+     */
+    suspend fun stopDetachedStream(timeoutMs: Long = 8_000L): TermuxCommandOutput {
+        val preflightError = checkOperationalPrerequisites()
+        if (preflightError != null) return preflightError
+
+        val consent = consentProvider()
+        if (verifiedBinaries[TermuxConstants.PYTHON_PATH] == true ||
+            checkExecutablePathExists(TermuxConstants.PYTHON_PATH, consent).first
+        ) {
+            val stopArgs = listOf("-c", STATIC_STREAM_STOP_PY)
+            val policy = TermuxSecurityPolicy.validateApprovedCommand(
+                executablePath = TermuxConstants.PYTHON_PATH,
+                arguments = stopArgs,
+                workDir = TermuxConstants.LOOPCAST_ROOT_DIR,
+                userConsentGranted = consent,
+                isInternalStreamStopper = true
+            )
+            if (policy is TermuxSecurityPolicy.ValidationResult.Valid) {
+                val res = transport.execute(
+                    executablePath = TermuxConstants.PYTHON_PATH,
+                    arguments = stopArgs,
+                    workDir = TermuxConstants.LOOPCAST_ROOT_DIR,
+                    background = true,
+                    label = "Stop Stream",
+                    description = "Gracefully stop LoopCast detached FFmpeg stream",
+                    timeoutMs = timeoutMs
+                )
+                if (res.executed && res.exitCode == 0) return res
+            }
+        }
+
+        return runExecutable(
+            executablePath = TermuxConstants.PKILL_PATH,
+            arguments = listOf("-INT", "ffmpeg"),
+            timeoutMs = timeoutMs,
+            label = "Stop Stream",
+            description = "Gracefully stop LoopCast FFmpeg process",
+            verifyBinaryExistsFirst = false
+        )
+    }
+
+    private fun checkOperationalPrerequisites(): TermuxCommandOutput? {
+        val snap = permissionManager.inspect()
+        return when {
+            !snap.permissionDeclaredInApk -> TermuxCommandOutput(false, -1, "", "", TermuxErrorCode.PERMISSION_NOT_DECLARED_IN_APK, snap.summary, snap.recoveryAction)
+            !snap.termuxInstalled -> TermuxCommandOutput(false, -1, "", "", TermuxErrorCode.TERMUX_NOT_INSTALLED, snap.summary, snap.recoveryAction)
+            !snap.isTermuxCompatible -> TermuxCommandOutput(false, -1, "", "", TermuxErrorCode.TERMUX_INCOMPATIBLE, snap.summary, snap.recoveryAction)
+            !snap.permissionGranted -> TermuxCommandOutput(false, -1, "", "", TermuxErrorCode.RUN_COMMAND_PERMISSION_MISSING, snap.summary, snap.recoveryAction)
+            else -> null
+        }
     }
 
     private suspend fun checkExecutablePathExists(
@@ -2193,6 +2404,323 @@ class TermuxBridge(
                     tb_text=traceback.format_exc()
                 )
                 sys.exit(1)
+        """.trimIndent()
+
+        /**
+         * Strictly static, allowlisted Termux Python worker that pulls a media file or manifest
+         * from LoopCast's authenticated `127.0.0.1/outbound/<key>` endpoint in 64KB chunks and
+         * writes it atomically into `~/loopcast/media/<destFileName>` (reusing exact-size cached files).
+         */
+        val STATIC_MEDIA_STAGE_WORKER_PY: String = """
+            import http.client, json, os, socket, sys, traceback, urllib.parse
+
+            def _emit_err(summary, exc=None, dest_path="", bridge_status="UNKNOWN"):
+                exc_type = type(exc).__name__ if exc is not None else "StageError"
+                exc_msg = str(exc) if exc is not None else summary
+                sys.stderr.write(
+                    f"BRIDGE_ERROR: {summary}\n"
+                    f"ExceptionType: {exc_type}\n"
+                    f"ExceptionMessage: {exc_msg}\n"
+                    f"DestPath: {dest_path}\n"
+                    f"BridgeConnectionStatus: {bridge_status}\n"
+                    f"CompleteTraceback:\n{traceback.format_exc()}\n"
+                )
+                sys.stderr.flush()
+
+            def _safe_dest_name(raw_name):
+                base = os.path.basename((raw_name or "").replace("\\", "/")).strip()
+                if not base or base in (".", "..") or ".." in base:
+                    raise ValueError(f"Unsafe stage filename: {raw_name}")
+                return base
+
+            def main():
+                if len(sys.argv) < 6:
+                    _emit_err(f"Missing media stage arguments (got {len(sys.argv) - 1}, expected 5)")
+                    sys.exit(2)
+
+                bridge_url = sys.argv[1]
+                token = sys.argv[2]
+                media_key = sys.argv[3]
+                dest_name = _safe_dest_name(sys.argv[4])
+                try:
+                    expected_size = int(sys.argv[5])
+                except Exception:
+                    expected_size = -1
+
+                media_dir = os.path.expanduser("~/loopcast/media")
+                os.makedirs(media_dir, exist_ok=True)
+                dest_path = os.path.join(media_dir, dest_name)
+
+                if expected_size > 0 and os.path.isfile(dest_path):
+                    actual_size = os.path.getsize(dest_path)
+                    if actual_size == expected_size:
+                        try:
+                            os.chmod(dest_path, 0o644)
+                        except Exception:
+                            pass
+                        sys.stdout.write(json.dumps({
+                            "ok": True,
+                            "path": dest_path,
+                            "bytes": actual_size,
+                            "cached": True
+                        }))
+                        return
+
+                parsed = urllib.parse.urlparse(bridge_url)
+                host = parsed.hostname or "127.0.0.1"
+                port = parsed.port or 0
+                if host != "127.0.0.1" or port <= 0 or port > 65535:
+                    _emit_err(f"Invalid bridge endpoint: {bridge_url}", exc=ValueError(bridge_url), dest_path=dest_path)
+                    sys.exit(3)
+
+                part_path = os.path.join(media_dir, f".{dest_name}.part")
+                conn = None
+                received = 0
+                try:
+                    conn = http.client.HTTPConnection(host, port, timeout=30)
+                    conn.request("GET", f"/outbound/{media_key}", headers={
+                        "Authorization": f"Bearer {token}",
+                        "Connection": "close",
+                    })
+                    resp = conn.getresponse()
+                    if resp.status != 200:
+                        err_body = resp.read(4096).decode("utf-8", errors="replace")
+                        _emit_err(
+                            f"Outbound media bridge returned HTTP {resp.status}: {err_body}",
+                            exc=RuntimeError(f"HTTP {resp.status}: {err_body}"),
+                            dest_path=dest_path,
+                            bridge_status=f"HTTP_{resp.status}"
+                        )
+                        sys.exit(5)
+
+                    with open(part_path, "wb") as out_f:
+                        while True:
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            out_f.write(chunk)
+                            received += len(chunk)
+
+                    if received <= 0:
+                        raise ValueError(f"Staged file is empty (0 bytes) for media_key={media_key}")
+                    if expected_size > 0 and received != expected_size:
+                        raise IOError(f"Incomplete outbound transfer ({received} of {expected_size} bytes received)")
+
+                    os.replace(part_path, dest_path)
+                    try:
+                        os.chmod(dest_path, 0o644)
+                    except Exception:
+                        pass
+                    sys.stdout.write(json.dumps({
+                        "ok": True,
+                        "path": dest_path,
+                        "bytes": received,
+                        "cached": False
+                    }))
+                except SystemExit:
+                    raise
+                except Exception as exc:
+                    if os.path.exists(part_path):
+                        try:
+                            os.remove(part_path)
+                        except Exception:
+                            pass
+                    _emit_err(f"Failed staging media to {dest_path}: {type(exc).__name__}: {exc}", exc=exc, dest_path=dest_path, bridge_status="ERROR")
+                    sys.exit(6)
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+
+            main()
+        """.trimIndent()
+
+        /**
+         * Strictly static, allowlisted Termux Python launcher for continuous live streams.
+         * Spawns FFmpeg in its own detached session (`start_new_session=True`), records PID in
+         * `~/loopcast/active_stream.pid`, redirects output to `~/loopcast/stream_<taskId>.log`,
+         * monitors startup for ~2.2s to surface immediate input/encoder/RTMP errors immediately,
+         * and exits 0 cleanly once the broadcast pipeline is verified running live.
+         */
+        val STATIC_STREAM_LAUNCHER_PY: String = """
+            import json, os, signal, subprocess, sys, time
+
+            def _terminate_existing(pid_file):
+                if not os.path.isfile(pid_file):
+                    return
+                try:
+                    with open(pid_file, "r", encoding="utf-8") as f:
+                        info = json.load(f)
+                    old_pid = int(info.get("pid") or 0)
+                except Exception:
+                    old_pid = 0
+                if old_pid > 1:
+                    cmdline = ""
+                    try:
+                        with open(f"/proc/{old_pid}/cmdline", "rb") as cf:
+                            cmdline = cf.read().decode("utf-8", errors="ignore")
+                    except Exception:
+                        cmdline = ""
+                    if "ffmpeg" in cmdline:
+                        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+                            try:
+                                os.kill(old_pid, sig)
+                            except ProcessLookupError:
+                                break
+                            except Exception:
+                                break
+                            time.sleep(0.35)
+                            try:
+                                os.kill(old_pid, 0)
+                            except ProcessLookupError:
+                                break
+                try:
+                    os.remove(pid_file)
+                except Exception:
+                    pass
+
+            def _extract_error_tail(log_path, fallback):
+                if not os.path.isfile(log_path):
+                    return fallback
+                try:
+                    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                        lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+                except Exception:
+                    return fallback
+                # Ignore progress frame= lines when summarizing fatal stderr
+                non_prog = [ln for ln in lines if not ln.startswith("frame=")]
+                selected = non_prog[-12:] if non_prog else lines[-12:]
+                return "\n".join(selected) if selected else fallback
+
+            def main():
+                if len(sys.argv) < 4:
+                    sys.stderr.write("ERROR: Missing stream launcher arguments.\n")
+                    sys.exit(2)
+
+                task_id = sys.argv[1]
+                ffmpeg_path = sys.argv[2]
+                ff_args = sys.argv[3:]
+
+                root_dir = os.path.expanduser("~/loopcast")
+                os.makedirs(root_dir, exist_ok=True)
+                pid_file = os.path.join(root_dir, "active_stream.pid")
+                log_file = os.path.join(root_dir, f"stream_{task_id}.log")
+
+                _terminate_existing(pid_file)
+
+                log_fh = open(log_file, "w", encoding="utf-8", errors="replace")
+                try:
+                    proc = subprocess.Popen(
+                        [ffmpeg_path] + ff_args,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_fh,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                        close_fds=True,
+                    )
+                except Exception as exc:
+                    log_fh.close()
+                    sys.stderr.write(f"ERROR: Failed to launch FFmpeg ({type(exc).__name__}: {exc})\n")
+                    sys.exit(1)
+
+                try:
+                    with open(pid_file, "w", encoding="utf-8") as pf:
+                        json.dump({"pid": proc.pid, "task_id": task_id, "log_file": log_file}, pf)
+                except Exception:
+                    pass
+
+                log_fh.close()
+
+                # Verify FFmpeg survives initial input/encoder/RTMP startup (~2.2s)
+                deadline = time.monotonic() + 2.2
+                rc = None
+                while time.monotonic() < deadline:
+                    rc = proc.poll()
+                    if rc is not None:
+                        break
+                    time.sleep(0.15)
+
+                if rc is None:
+                    sys.stdout.write(json.dumps({
+                        "ok": True,
+                        "pid": proc.pid,
+                        "task_id": task_id,
+                        "log_file": log_file,
+                        "live": True,
+                    }))
+                    return
+
+                try:
+                    if os.path.isfile(pid_file):
+                        with open(pid_file, "r", encoding="utf-8") as pf:
+                            info = json.load(pf)
+                        if int(info.get("pid") or 0) == proc.pid:
+                            os.remove(pid_file)
+                except Exception:
+                    pass
+
+                tail = _extract_error_tail(log_file, f"FFmpeg exited immediately with code {rc}.")
+                sys.stderr.write(tail + "\n")
+                sys.exit(rc if rc != 0 else 1)
+
+            main()
+        """.trimIndent()
+
+        /**
+         * Strictly static, allowlisted Termux Python stopper for LoopCast's active stream PID.
+         */
+        val STATIC_STREAM_STOP_PY: String = """
+            import json, os, signal, subprocess, sys, time
+
+            def main():
+                root_dir = os.path.expanduser("~/loopcast")
+                pid_file = os.path.join(root_dir, "active_stream.pid")
+                stopped = False
+                if os.path.isfile(pid_file):
+                    try:
+                        with open(pid_file, "r", encoding="utf-8") as f:
+                            info = json.load(f)
+                        pid = int(info.get("pid") or 0)
+                    except Exception:
+                        pid = 0
+                    if pid > 1:
+                        cmdline = ""
+                        try:
+                            with open(f"/proc/{pid}/cmdline", "rb") as cf:
+                                cmdline = cf.read().decode("utf-8", errors="ignore")
+                        except Exception:
+                            cmdline = ""
+                        if "ffmpeg" in cmdline:
+                            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+                                try:
+                                    os.kill(pid, sig)
+                                    stopped = True
+                                except ProcessLookupError:
+                                    stopped = True
+                                    break
+                                except Exception:
+                                    break
+                                time.sleep(0.4)
+                                try:
+                                    os.kill(pid, 0)
+                                except ProcessLookupError:
+                                    break
+                    try:
+                        os.remove(pid_file)
+                    except Exception:
+                        pass
+
+                if not stopped:
+                    try:
+                        subprocess.run(["pkill", "-INT", "ffmpeg"], check=False)
+                    except Exception:
+                        pass
+
+                sys.stdout.write(json.dumps({"ok": True, "stopped": stopped}))
+
+            main()
         """.trimIndent()
 
         fun deliverResult(

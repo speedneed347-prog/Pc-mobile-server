@@ -696,17 +696,26 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private suspend fun stageMobileUriForTermux(item: MediaItemEntity): String? = withContext(Dispatchers.IO) {
-        val uriStr = item.localContentUri ?: return@withContext null
+        val uriStr = item.localContentUri?.trim()?.takeIf { it.isNotEmpty() } ?: return@withContext null
         val uri = Uri.parse(uriStr)
-        val stagingDir = File(appContext.getExternalFilesDir("media_stage"), "").apply { mkdirs() }
-        val target = File(stagingDir, "${item.mediaUuid}_${InputValidator.sanitizeFilename(item.displayName)}")
-        if (target.exists() && target.length() > 0L) return@withContext target.absolutePath
-        runCatching {
-            appContext.contentResolver.openInputStream(uri)?.use { input ->
-                target.outputStream().use { output -> input.copyTo(output) }
+        when (uri.scheme?.lowercase()) {
+            "content" -> {
+                val readable = runCatching {
+                    appContext.contentResolver.openInputStream(uri)?.use { true } ?: false
+                }.getOrDefault(false)
+                if (readable) uriStr else null
             }
-            if (target.exists() && target.length() > 0L) target.absolutePath else null
-        }.getOrNull()
+            "file", null -> {
+                val path = if (uri.scheme == "file") uri.path else uriStr
+                val file = path?.let(::File)
+                if (file != null && file.exists() && file.isFile && file.canRead() && file.length() > 0L) {
+                    file.absolutePath
+                } else {
+                    null
+                }
+            }
+            else -> null
+        }
     }
 
     // --- Media Library, Playlists & Mobile-to-PC Transfer ---

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.media.MediaCodecList
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Environment
 import android.os.StatFs
@@ -146,7 +147,7 @@ class MobileTermuxEngine(
             )
         }
 
-        if (request.mediaPaths.any { !TermuxSecurityPolicy.isSafeLoopCastFilePath(it) }) {
+        if (request.mediaPaths.any { !it.startsWith("content://") && !TermuxSecurityPolicy.isSafeLoopCastFilePath(it) }) {
             return@withContext EngineResult.Failure(
                 reason = "Blocked unsafe media file path.",
                 troubleshooting = "Re-select media files from the Playlists & Media Library."
@@ -159,62 +160,122 @@ class MobileTermuxEngine(
             )
         }
 
-        val resolvedEncoder = FfmpegCommandBuilder.selectVideoEncoder(
-            preference = request.encoderPreference,
-            availableEncoders = status.detectedEncoders
-        )
-
-        val concatFile = if (request.mediaPaths.size > 1) {
-            val dir = File(context.getExternalFilesDir(null), "loopcast_manifests").apply { mkdirs() }
-            val file = File(dir, "playlist_${request.taskId}.ffconcat")
-            file.writeText(FfmpegCommandBuilder.buildConcatManifest(request.mediaPaths))
-            file.absolutePath
-        } else null
-
-        val args = FfmpegCommandBuilder.buildStreamArgs(
-            request = request,
-            concatListPath = concatFile,
-            micPipePath = null,
-            resolvedEncoder = resolvedEncoder
-        )
-
-        val redactedArgs = InputValidator.redactSecrets(args.joinToString(" "), listOf(request.streamKey))
-        emitLog("MobileStream", "INFO", "Dispatching Termux FFmpeg pipeline ($resolvedEncoder): $redactedArgs")
-
         _telemetry.value = _telemetry.value.copy(
             isLive = false,
             activeTaskId = request.taskId,
-            connectionStatus = "Launching Termux FFmpeg...",
+            connectionStatus = "Preparing Media for Termux...",
             currentMediaName = request.mediaPaths.firstOrNull()?.substringAfterLast("/") ?: "Playlist",
             outputResolution = request.resolution,
-            activeEncoder = resolvedEncoder,
             lastError = null
         )
 
-        val output = termuxBridge.runExecutable(
-            executablePath = TermuxConstants.FFMPEG_PATH,
-            arguments = args.drop(1), // drop binary name
-            workDir = TermuxConstants.LOOPCAST_ROOT_DIR,
-            background = true,
-            timeoutMs = 12_000L,
-            label = "LoopCast Live Stream",
-            description = "FFmpeg RTMP/RTMPS broadcast pipeline"
+        // Stage local Android / SAF / Private-Library media inputs into Termux's readable ~/loopcast/media
+        // directory over the authenticated 127.0.0.1 bridge so Android 11+ Scoped Storage never causes EACCES.
+        val stagedMediaPaths = mutableListOf<String>()
+        for ((index, rawPath) in request.mediaPaths.withIndex()) {
+            when (val staged = ensureInputAccessibleInTermux(rawPath, "stream_in_${index}")) {
+                is EngineResult.Success -> stagedMediaPaths += staged.data
+                is EngineResult.Failure -> {
+                    _telemetry.value = _telemetry.value.copy(
+                        isLive = false,
+                        connectionStatus = "Media Staging Failed",
+                        lastError = staged.reason
+                    )
+                    emitLog("MobileStream", "ERROR", staged.reason)
+                    return@withContext staged
+                }
+            }
+        }
+
+        val stagedWatermark = if (request.watermark.enabled && request.watermark.logoPathOrUri.isNotBlank()) {
+            when (val stagedLogo = ensureInputAccessibleInTermux(request.watermark.logoPathOrUri, "wm_logo")) {
+                is EngineResult.Success -> request.watermark.copy(logoPathOrUri = stagedLogo.data)
+                is EngineResult.Failure -> {
+                    emitLog("MobileStream", "WARN", "Watermark logo skipped (${stagedLogo.reason}); streaming without image overlay.")
+                    request.watermark.copy(logoPathOrUri = "")
+                }
+            }
+        } else {
+            request.watermark
+        }
+
+        val concatFileTermuxPath = if (stagedMediaPaths.size > 1) {
+            val manifestText = FfmpegCommandBuilder.buildConcatManifest(stagedMediaPaths)
+            when (val stagedManifest = stageBytesInTermux(
+                keyHint = "manifest_${request.taskId}",
+                targetFileName = "playlist_${TermuxDownloadBridgeServer.sanitizeTaskId(request.taskId)}.ffconcat",
+                bytes = manifestText.toByteArray(Charsets.UTF_8),
+                contentType = "text/plain; charset=utf-8"
+            )) {
+                is EngineResult.Success -> stagedManifest.data
+                is EngineResult.Failure -> {
+                    _telemetry.value = _telemetry.value.copy(
+                        isLive = false,
+                        connectionStatus = "Playlist Staging Failed",
+                        lastError = stagedManifest.reason
+                    )
+                    emitLog("MobileStream", "ERROR", stagedManifest.reason)
+                    return@withContext stagedManifest
+                }
+            }
+        } else null
+
+        var effectiveRequest = request.copy(
+            mediaPaths = stagedMediaPaths,
+            watermark = stagedWatermark
         )
+        var usedEncoder = FfmpegCommandBuilder.selectVideoEncoder(
+            preference = effectiveRequest.encoderPreference,
+            availableEncoders = status.detectedEncoders
+        )
+
+        var output = dispatchStreamLaunch(effectiveRequest, concatFileTermuxPath, usedEncoder)
+
+        // Fallback 1: If Hardware MediaCodec fails inside Termux CLI when Automatic is selected, retry cleanly with libx264
+        if ((!output.executed || output.exitCode != 0) &&
+            effectiveRequest.encoderPreference == com.example.model.EncoderPreference.AUTOMATIC &&
+            usedEncoder != "libx264" &&
+            isEncoderInitFailure(output)
+        ) {
+            emitLog(
+                "MobileStream",
+                "WARN",
+                "Encoder '$usedEncoder' could not initialize in Termux CLI; retrying automatically with Software (libx264)."
+            )
+            usedEncoder = "libx264"
+            output = dispatchStreamLaunch(effectiveRequest, concatFileTermuxPath, usedEncoder)
+        }
+
+        // Fallback 2: If input video has no audio track (e.g. Video Only download) and [0:a] failed, retry with silent stereo track
+        if ((!output.executed || output.exitCode != 0) &&
+            effectiveRequest.audioMixer.videoAudioEnabled &&
+            isMissingAudioStreamFailure(output)
+        ) {
+            emitLog(
+                "MobileStream",
+                "WARN",
+                "Selected video has no audio track; switching to silent stereo track (anullsrc) for RTMP compatibility."
+            )
+            effectiveRequest = effectiveRequest.copy(
+                audioMixer = effectiveRequest.audioMixer.copy(videoAudioEnabled = false)
+            )
+            output = dispatchStreamLaunch(effectiveRequest, concatFileTermuxPath, usedEncoder)
+        }
 
         return@withContext if (output.executed && output.exitCode == 0) {
             activeStreamPidHint = request.taskId
             _telemetry.value = _telemetry.value.copy(
                 isLive = true,
-                isRecording = request.recordSimultaneously,
-                connectionStatus = "Live via Termux ($resolvedEncoder)",
+                isRecording = effectiveRequest.recordSimultaneously,
+                connectionStatus = "Live via Termux ($usedEncoder)",
+                activeEncoder = usedEncoder,
                 lastError = null
             )
-            EngineResult.Success(request.taskId, "Stream started on Mobile Termux engine ($resolvedEncoder).")
+            emitLog("MobileStream", "INFO", "Live stream active on Termux ($usedEncoder).")
+            EngineResult.Success(request.taskId, "Stream started on Mobile Termux engine ($usedEncoder).")
         } else {
-            val err = InputValidator.redactSecrets(
-                output.errorMessage ?: output.stderr.ifBlank { "Termux FFmpeg exited with code ${output.exitCode}" },
-                listOf(request.streamKey)
-            )
+            val rawErr = output.stderr.ifBlank { output.errorMessage ?: "Termux FFmpeg exited with code ${output.exitCode}" }
+            val err = InputValidator.redactSecrets(rawErr, listOf(request.streamKey))
             _telemetry.value = _telemetry.value.copy(
                 isLive = false,
                 isRecording = false,
@@ -223,22 +284,55 @@ class MobileTermuxEngine(
             )
             emitLog("MobileStream", "ERROR", err)
             EngineResult.Failure(
-                reason = err,
+                reason = err.lineSequence().lastOrNull { it.isNotBlank() } ?: err,
                 troubleshooting = output.recoveryAction
-                    ?: "Verify stream URL/key, media file access in Termux (termux-setup-storage), and network connectivity."
+                    ?: "Verify RTMP server URL & stream key, set Video Encoder to Software (libx264) if hardware codec fails, and check Engine Logs."
             )
         }
     }
 
-    override suspend fun stopStream(): EngineResult<Unit> = withContext(Dispatchers.IO) {
-        val output = termuxBridge.runExecutable(
-            executablePath = TermuxConstants.PKILL_PATH,
-            arguments = listOf("-INT", "ffmpeg"),
-            timeoutMs = 6000L,
-            label = "Stop Stream",
-            description = "Gracefully stop LoopCast FFmpeg process",
-            verifyBinaryExistsFirst = false
+    private suspend fun dispatchStreamLaunch(
+        request: StreamRequest,
+        concatFileTermuxPath: String?,
+        resolvedEncoder: String
+    ): TermuxCommandOutput {
+        val args = FfmpegCommandBuilder.buildStreamArgs(
+            request = request,
+            concatListPath = concatFileTermuxPath,
+            micPipePath = null,
+            resolvedEncoder = resolvedEncoder
         )
+        val redactedArgs = InputValidator.redactSecrets(args.joinToString(" "), listOf(request.streamKey))
+        emitLog("MobileStream", "INFO", "Dispatching Termux FFmpeg pipeline ($resolvedEncoder): $redactedArgs")
+        _telemetry.value = _telemetry.value.copy(
+            connectionStatus = "Launching Termux FFmpeg ($resolvedEncoder)...",
+            activeEncoder = resolvedEncoder
+        )
+        return termuxBridge.launchDetachedStream(
+            taskId = request.taskId,
+            ffmpegArgsWithoutBinary = args.drop(1),
+            timeoutMs = 20_000L
+        )
+    }
+
+    private fun isEncoderInitFailure(output: TermuxCommandOutput): Boolean {
+        val combined = "${output.errorMessage.orEmpty()}\n${output.stderr}".lowercase()
+        return combined.contains("mediacodec") ||
+            combined.contains("cannot create") ||
+            combined.contains("unknown encoder") ||
+            combined.contains("error initializing output stream") ||
+            combined.contains("generic error in an external library")
+    }
+
+    private fun isMissingAudioStreamFailure(output: TermuxCommandOutput): Boolean {
+        val combined = "${output.errorMessage.orEmpty()}\n${output.stderr}".lowercase()
+        return (combined.contains("stream specifier") && combined.contains(":a")) ||
+            combined.contains("matches no streams") ||
+            combined.contains("does not contain any stream")
+    }
+
+    override suspend fun stopStream(): EngineResult<Unit> = withContext(Dispatchers.IO) {
+        val output = termuxBridge.stopDetachedStream(timeoutMs = 8_000L)
         activeStreamPidHint = null
         _telemetry.value = _telemetry.value.copy(
             isLive = false,
@@ -246,7 +340,7 @@ class MobileTermuxEngine(
             connectionStatus = "Stopped",
             activeTaskId = null
         )
-        emitLog("MobileStream", "INFO", "Sent SIGINT stop signal to Termux FFmpeg.")
+        emitLog("MobileStream", "INFO", "Sent stop signal to Termux FFmpeg live stream.")
         if (output.executed) {
             EngineResult.Success(Unit, "Mobile FFmpeg stream stopped.")
         } else {
@@ -271,15 +365,19 @@ class MobileTermuxEngine(
                 _termuxStatus.value.primaryRecoveryInstruction.orEmpty()
             )
         }
-        if (!TermuxSecurityPolicy.isSafeLoopCastFilePath(inputMediaPath) ||
+        if ((!inputMediaPath.startsWith("content://") && !TermuxSecurityPolicy.isSafeLoopCastFilePath(inputMediaPath)) ||
             !TermuxSecurityPolicy.isSafeLoopCastFilePath(outputPath)
         ) {
             return@withContext EngineResult.Failure("Blocked unsafe recording input or output path.")
         }
+        val stagedInput = when (val staged = ensureInputAccessibleInTermux(inputMediaPath, "rec_${taskId}")) {
+            is EngineResult.Success -> staged.data
+            is EngineResult.Failure -> return@withContext staged
+        }
         val safeFmt = if (InputValidator.isAllowedFormat(format)) format else "mp4"
         val args = listOf(
             "-hide_banner", "-y",
-            "-i", inputMediaPath,
+            "-i", stagedInput,
             "-c", "copy",
             "-f", safeFmt,
             outputPath
@@ -592,13 +690,17 @@ class MobileTermuxEngine(
         codec: String,
         extractAudioOnly: Boolean
     ): EngineResult<String> = withContext(Dispatchers.IO) {
-        if (!TermuxSecurityPolicy.isSafeLoopCastFilePath(inputPath) ||
+        if ((!inputPath.startsWith("content://") && !TermuxSecurityPolicy.isSafeLoopCastFilePath(inputPath)) ||
             !TermuxSecurityPolicy.isSafeLoopCastFilePath(outputPath)
         ) {
             return@withContext EngineResult.Failure("Blocked unsafe conversion input or output path.")
         }
+        val stagedInput = when (val staged = ensureInputAccessibleInTermux(inputPath, "conv_${taskId}")) {
+            is EngineResult.Success -> staged.data
+            is EngineResult.Failure -> return@withContext staged
+        }
         val args = FfmpegCommandBuilder.buildConversionArgs(
-            inputPath = inputPath,
+            inputPath = stagedInput,
             outputPath = outputPath,
             outputFormat = outputFormat,
             resolution = resolution,
@@ -606,7 +708,7 @@ class MobileTermuxEngine(
             codec = codec,
             extractAudioOnly = extractAudioOnly
         )
-        emitLog("MobileConverter", "INFO", "Starting Termux conversion: $inputPath -> $outputPath")
+        emitLog("MobileConverter", "INFO", "Starting Termux conversion: $stagedInput -> $outputPath")
         val res = termuxBridge.runExecutable(
             executablePath = TermuxConstants.FFMPEG_PATH,
             arguments = args.drop(1),
@@ -622,6 +724,115 @@ class MobileTermuxEngine(
             emitLog("MobileConverter", "ERROR", err)
             EngineResult.Failure(err, res.recoveryAction.orEmpty())
         }
+    }
+
+    /**
+     * Ensures [pathOrUri] can be opened directly by Termux FFmpeg without EACCES Scoped Storage errors.
+     * - Paths already inside Termux's workspace (`~/loopcast/...`) pass straight through.
+     * - App-private files (`filesDir`, `Android/data/.../media_stage`, `loopcast_personal_library`) and
+     *   `content://` URIs are streamed over LoopCast's authenticated `127.0.0.1` bridge into
+     *   Termux's writable `~/loopcast/media/` directory (reusing exact-size cached copies).
+     */
+    suspend fun ensureInputAccessibleInTermux(
+        pathOrUri: String,
+        keyPrefix: String = "media"
+    ): EngineResult<String> = withContext(Dispatchers.IO) {
+        if (pathOrUri.startsWith(TermuxConstants.TERMUX_HOME)) {
+            return@withContext EngineResult.Success(pathOrUri)
+        }
+
+        val mediaKey = TermuxDownloadBridgeServer.sanitizeTaskId(
+            "${keyPrefix}_${pathOrUri.hashCode().toUInt().toString(16)}"
+        )
+
+        val registration = if (pathOrUri.startsWith("content://")) {
+            val uri = Uri.parse(pathOrUri)
+            val totalLen = runCatching {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+            }.getOrNull()?.takeIf { it > 0L } ?: -1L
+            val uriHash = pathOrUri.hashCode().toUInt().toString(16)
+            val rawName = uri.lastPathSegment?.substringAfterLast('/') ?: "staged_media.mp4"
+            val nameWithExt = if (rawName.contains('.')) rawName else "${rawName}.mp4"
+            val sizeTag = if (totalLen > 0L) "${totalLen}_" else ""
+            val destName = sanitizeStageDestName("c_${uriHash}_${sizeTag}${nameWithExt}")
+            downloadBridgeServer.registerOutboundStream(
+                mediaKey = mediaKey,
+                targetFileName = destName,
+                totalBytes = totalLen,
+                streamOpener = { runCatching { context.contentResolver.openInputStream(uri) }.getOrNull() }
+            )
+        } else {
+            val file = File(pathOrUri)
+            if (!file.exists() || !file.isFile || !file.canRead()) {
+                return@withContext EngineResult.Failure(
+                    reason = "Source media file is missing or unreadable on device: ${file.name}",
+                    troubleshooting = "Re-import or re-select this file in Playlists & Media Library."
+                )
+            }
+            val size = file.length()
+            if (size <= 0L) {
+                return@withContext EngineResult.Failure(
+                    reason = "Source media file is empty (0 bytes): ${file.name}",
+                    troubleshooting = "Select a valid, non-empty media file."
+                )
+            }
+            val destName = sanitizeStageDestName("${size}_${file.name}")
+            downloadBridgeServer.registerOutboundFile(
+                mediaKey = mediaKey,
+                targetFileName = destName,
+                file = file
+            )
+        }
+
+        return@withContext stageRegistrationToTermux(registration)
+    }
+
+    private suspend fun stageBytesInTermux(
+        keyHint: String,
+        targetFileName: String,
+        bytes: ByteArray,
+        contentType: String
+    ): EngineResult<String> {
+        val reg = downloadBridgeServer.registerOutboundBytes(
+            mediaKey = keyHint,
+            targetFileName = sanitizeStageDestName(targetFileName),
+            bytes = bytes,
+            contentType = contentType
+        )
+        return stageRegistrationToTermux(reg)
+    }
+
+    private suspend fun stageRegistrationToTermux(
+        registration: OutboundMediaRegistration
+    ): EngineResult<String> {
+        return try {
+            val stageOut = termuxBridge.stageMediaToTermux(registration)
+            if (!stageOut.executed || stageOut.exitCode != 0) {
+                val err = stageOut.stderr.ifBlank { stageOut.errorMessage ?: "Failed staging media into Termux workspace." }
+                return EngineResult.Failure(
+                    reason = YtDlpMetadataParser.sanitizeErrorForUi(err, "Failed staging media for Termux FFmpeg."),
+                    troubleshooting = stageOut.recoveryAction
+                        ?: "Ensure Termux Python is installed (pkg install -y python) and LoopCast stays open briefly."
+                )
+            }
+            val parsedPath = runCatching {
+                org.json.JSONObject(stageOut.stdout.trim()).optString("path")
+            }.getOrNull()?.takeIf { it.isNotBlank() }
+                ?: "${TermuxConstants.LOOPCAST_MEDIA_DIR}/${registration.targetFileName}"
+            emitLog("MobileBridge", "INFO", "Staged Termux media ready: $parsedPath (${registration.expectedSizeBytes} bytes)")
+            EngineResult.Success(parsedPath)
+        } finally {
+            downloadBridgeServer.unregisterOutbound(registration.mediaKey)
+        }
+    }
+
+    private fun sanitizeStageDestName(rawName: String): String {
+        return rawName
+            .replace(Regex("[^A-Za-z0-9._()-]"), "_")
+            .replace("..", "_")
+            .trim('.')
+            .take(180)
+            .ifBlank { "staged_media.mp4" }
     }
 
     override suspend fun cancelTask(taskId: String): EngineResult<Unit> = withContext(Dispatchers.IO) {

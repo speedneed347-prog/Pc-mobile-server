@@ -39,6 +39,14 @@ data class BridgeJobRegistration(
     val bearerToken: String
 )
 
+data class OutboundMediaRegistration(
+    val mediaKey: String,
+    val bridgeBaseUrl: String,
+    val bearerToken: String,
+    val targetFileName: String,
+    val expectedSizeBytes: Long
+)
+
 /**
  * Loopback-only (`127.0.0.1`) authenticated Termux-to-LoopCast file transfer and live progress bridge.
  *
@@ -73,10 +81,19 @@ class TermuxDownloadBridgeServer(
         @Volatile var transferError: String? = null
     )
 
+    private data class OutboundMediaEntry(
+        val mediaKey: String,
+        val bearerTokenBytes: ByteArray,
+        val contentType: String,
+        val totalBytes: Long,
+        val streamOpener: () -> InputStream?
+    )
+
     private var serverSocket: ServerSocket? = null
     private val executor = Executors.newCachedThreadPool()
     private val running = AtomicBoolean(false)
     private val jobs = ConcurrentHashMap<String, ActiveJobContext>()
+    private val outboundEntries = ConcurrentHashMap<String, OutboundMediaEntry>()
     private val secureRandom = SecureRandom()
 
     val isRunning: Boolean
@@ -177,12 +194,76 @@ class TermuxDownloadBridgeServer(
         jobs.remove(sanitizeTaskId(taskId))
     }
 
+    fun registerOutboundFile(
+        mediaKey: String,
+        targetFileName: String,
+        file: File,
+        contentType: String = "application/octet-stream"
+    ): OutboundMediaRegistration {
+        val length = if (file.exists() && file.isFile) file.length() else -1L
+        return registerOutboundStream(
+            mediaKey = mediaKey,
+            targetFileName = targetFileName,
+            totalBytes = length,
+            contentType = contentType,
+            streamOpener = { if (file.exists() && file.canRead()) file.inputStream() else null }
+        )
+    }
+
+    fun registerOutboundBytes(
+        mediaKey: String,
+        targetFileName: String,
+        bytes: ByteArray,
+        contentType: String = "text/plain; charset=utf-8"
+    ): OutboundMediaRegistration {
+        return registerOutboundStream(
+            mediaKey = mediaKey,
+            targetFileName = targetFileName,
+            totalBytes = bytes.size.toLong(),
+            contentType = contentType,
+            streamOpener = { bytes.inputStream() }
+        )
+    }
+
+    fun registerOutboundStream(
+        mediaKey: String,
+        targetFileName: String,
+        totalBytes: Long,
+        contentType: String = "application/octet-stream",
+        streamOpener: () -> InputStream?
+    ): OutboundMediaRegistration {
+        val safeKey = sanitizeTaskId(mediaKey)
+        val listenPort = ensureStarted()
+        val tokenBytes = ByteArray(32)
+        secureRandom.nextBytes(tokenBytes)
+        val tokenHex = tokenBytes.joinToString("") { "%02x".format(it) }
+        outboundEntries[safeKey] = OutboundMediaEntry(
+            mediaKey = safeKey,
+            bearerTokenBytes = tokenHex.toByteArray(Charsets.UTF_8),
+            contentType = contentType,
+            totalBytes = totalBytes,
+            streamOpener = streamOpener
+        )
+        return OutboundMediaRegistration(
+            mediaKey = safeKey,
+            bridgeBaseUrl = "http://127.0.0.1:$listenPort",
+            bearerToken = tokenHex,
+            targetFileName = targetFileName,
+            expectedSizeBytes = totalBytes
+        )
+    }
+
+    fun unregisterOutbound(mediaKey: String) {
+        outboundEntries.remove(sanitizeTaskId(mediaKey))
+    }
+
     @Synchronized
     fun stop() {
         running.set(false)
         runCatching { serverSocket?.close() }
         serverSocket = null
         jobs.clear()
+        outboundEntries.clear()
     }
 
     private fun acceptLoop(server: ServerSocket) {
@@ -249,6 +330,37 @@ class TermuxDownloadBridgeServer(
                 }
                 val action = segments[0]
                 val taskId = sanitizeTaskId(segments[1])
+
+                if (action == "outbound") {
+                    val outbound = outboundEntries[taskId]
+                    if (outbound == null) {
+                        writeErrorResponse(output, 404, "Not Found", "Unknown outbound media session: $taskId")
+                        responseSent = true
+                        return
+                    }
+                    val authHeader = headers["authorization"].orEmpty()
+                    val suppliedToken = if (authHeader.startsWith("Bearer ", ignoreCase = true)) {
+                        authHeader.substring(7).trim()
+                    } else ""
+                    val authorized = suppliedToken.isNotEmpty() && MessageDigest.isEqual(
+                        suppliedToken.toByteArray(Charsets.UTF_8),
+                        outbound.bearerTokenBytes
+                    )
+                    if (!authorized) {
+                        writeErrorResponse(output, 401, "Unauthorized", "Invalid bridge authorization token for outbound media $taskId")
+                        responseSent = true
+                        return
+                    }
+                    if (method == "GET" || method == "HEAD") {
+                        handleOutboundMediaGet(output, headers, outbound, headOnly = method == "HEAD")
+                        responseSent = true
+                    } else {
+                        writeErrorResponse(output, 405, "Method Not Allowed", "Method $method not allowed on /outbound")
+                        responseSent = true
+                    }
+                    return
+                }
+
                 val job = jobs[taskId]
                 if (job == null) {
                     writeErrorResponse(output, 404, "Not Found", "Unknown task session: $taskId")
@@ -298,6 +410,111 @@ class TermuxDownloadBridgeServer(
                 if (!responseSent) {
                     writeErrorResponse(output, 500, "Internal Server Error", msg)
                 }
+            }
+        }
+    }
+
+    private fun handleOutboundMediaGet(
+        output: OutputStream,
+        headers: Map<String, String>,
+        entry: OutboundMediaEntry,
+        headOnly: Boolean
+    ) {
+        val stream = entry.streamOpener()
+        if (stream == null) {
+            writeErrorResponse(output, 404, "Not Found", "Source media is missing or unreadable on LoopCast.")
+            return
+        }
+        stream.use { inputStream ->
+            val total = entry.totalBytes
+            val rangeHeader = headers["range"]
+            if (total > 0L && rangeHeader != null && rangeHeader.startsWith("bytes=", ignoreCase = true)) {
+                val spec = rangeHeader.substring(6).trim().substringBefore(',')
+                val parts = spec.split('-', limit = 2)
+                val start = parts.getOrNull(0)?.toLongOrNull() ?: 0L
+                val endReq = parts.getOrNull(1)?.toLongOrNull() ?: (total - 1L)
+                val end = minOf(endReq, total - 1L)
+                if (start < 0L || start >= total || end < start) {
+                    val h = buildString {
+                        append("HTTP/1.1 416 Range Not Satisfiable\r\n")
+                        append("Content-Range: bytes */$total\r\n")
+                        append("Content-Length: 0\r\n")
+                        append("Connection: close\r\n\r\n")
+                    }.toByteArray(Charsets.US_ASCII)
+                    output.write(h)
+                    output.flush()
+                    return
+                }
+                val sliceLen = (end - start) + 1L
+                var skipped = 0L
+                while (skipped < start) {
+                    val s = inputStream.skip(start - skipped)
+                    if (s > 0L) {
+                        skipped += s
+                    } else {
+                        val b = inputStream.read()
+                        if (b == -1) break
+                        skipped++
+                    }
+                }
+                val h = buildString {
+                    append("HTTP/1.1 206 Partial Content\r\n")
+                    append("Content-Type: ${entry.contentType}\r\n")
+                    append("Accept-Ranges: bytes\r\n")
+                    append("Content-Range: bytes $start-$end/$total\r\n")
+                    append("Content-Length: $sliceLen\r\n")
+                    append("Connection: close\r\n\r\n")
+                }.toByteArray(Charsets.US_ASCII)
+                output.write(h)
+                if (!headOnly) {
+                    val buf = ByteArray(64 * 1024)
+                    var rem = sliceLen
+                    while (rem > 0L) {
+                        val n = inputStream.read(buf, 0, minOf(buf.size.toLong(), rem).toInt())
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                        rem -= n
+                    }
+                }
+                output.flush()
+                return
+            }
+
+            if (total >= 0L) {
+                val h = buildString {
+                    append("HTTP/1.1 200 OK\r\n")
+                    append("Content-Type: ${entry.contentType}\r\n")
+                    append("Accept-Ranges: bytes\r\n")
+                    append("Content-Length: $total\r\n")
+                    append("Connection: close\r\n\r\n")
+                }.toByteArray(Charsets.US_ASCII)
+                output.write(h)
+                if (!headOnly) {
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = inputStream.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                    }
+                }
+                output.flush()
+            } else {
+                // Unknown length fallback (read cleanly without unbounded buffering for normal streams)
+                val h = buildString {
+                    append("HTTP/1.1 200 OK\r\n")
+                    append("Content-Type: ${entry.contentType}\r\n")
+                    append("Connection: close\r\n\r\n")
+                }.toByteArray(Charsets.US_ASCII)
+                output.write(h)
+                if (!headOnly) {
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = inputStream.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                    }
+                }
+                output.flush()
             }
         }
     }

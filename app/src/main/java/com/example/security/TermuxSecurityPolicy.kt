@@ -36,7 +36,10 @@ object TermuxSecurityPolicy {
         userConsentGranted: Boolean,
         isInternalDiagnosticScript: Boolean = false,
         isInternalMetadataProbe: Boolean = false,
-        isInternalDownloadWorker: Boolean = false
+        isInternalDownloadWorker: Boolean = false,
+        isInternalMediaStager: Boolean = false,
+        isInternalStreamLauncher: Boolean = false,
+        isInternalStreamStopper: Boolean = false
     ): ValidationResult {
         if (!userConsentGranted) {
             return ValidationResult.Rejected(
@@ -48,11 +51,17 @@ object TermuxSecurityPolicy {
             return ValidationResult.Rejected("Invalid executable path.")
         }
 
+        val isInternalPython = isInternalMetadataProbe ||
+            isInternalDownloadWorker ||
+            isInternalMediaStager ||
+            isInternalStreamLauncher ||
+            isInternalStreamStopper
+
         if (isInternalDiagnosticScript) {
             if (executablePath != TermuxConstants.SH_PATH) {
                 return ValidationResult.Rejected("Internal diagnostic probe must use ${TermuxConstants.SH_PATH}.")
             }
-        } else if (isInternalMetadataProbe || isInternalDownloadWorker) {
+        } else if (isInternalPython) {
             if (executablePath != TermuxConstants.PYTHON_PATH) {
                 return ValidationResult.Rejected("Internal Termux worker must use ${TermuxConstants.PYTHON_PATH}.")
             }
@@ -123,6 +132,52 @@ object TermuxSecurityPolicy {
                     if (!validWorker) {
                         return ValidationResult.Rejected(
                             "Blocked invalid download worker arguments. Only LoopCast's static yt-dlp worker targeting 127.0.0.1 is permitted."
+                        )
+                    }
+                } else if (isInternalMediaStager) {
+                    val validStager = arguments.size == 7 &&
+                        arguments[0] == "-c" &&
+                        arguments[1] == com.example.engine.TermuxBridge.STATIC_MEDIA_STAGE_WORKER_PY &&
+                        arguments[2].matches(Regex("^http://127\\.0\\.0\\.1:\\d{2,5}$")) &&
+                        arguments[3].matches(Regex("^[0-9a-fA-F]{64}$")) &&
+                        arguments[4].matches(Regex("^[A-Za-z0-9_-]{1,64}$")) &&
+                        arguments[5].matches(Regex("^[A-Za-z0-9._()-]{1,180}$")) &&
+                        !arguments[5].contains("..") &&
+                        arguments[6].matches(Regex("^-?\\d{1,15}$"))
+                    if (!validStager) {
+                        return ValidationResult.Rejected(
+                            "Blocked invalid media stager arguments. Only LoopCast's static stager targeting 127.0.0.1 is permitted."
+                        )
+                    }
+                } else if (isInternalStreamLauncher) {
+                    val ffArgs = arguments.drop(4)
+                    val targetArg = ffArgs.lastOrNull().orEmpty()
+                    val hasValidTarget = InputValidator.isValidRtmpUrl(targetArg) || (
+                        targetArg.startsWith("[f=flv") &&
+                            !targetArg.contains("..") &&
+                            (targetArg.contains("rtmp://", ignoreCase = true) ||
+                                targetArg.contains("rtmps://", ignoreCase = true))
+                        )
+                    val validLauncher = arguments.size >= 6 &&
+                        arguments[0] == "-c" &&
+                        arguments[1] == com.example.engine.TermuxBridge.STATIC_STREAM_LAUNCHER_PY &&
+                        arguments[2].matches(Regex("^[A-Za-z0-9_-]{1,64}$")) &&
+                        arguments[3] == TermuxConstants.FFMPEG_PATH &&
+                        ffArgs.none { it.contains('\u0000') || it.contains('\n') || it.contains('\r') } &&
+                        ffArgs.contains("-i") &&
+                        hasValidTarget
+                    if (!validLauncher) {
+                        return ValidationResult.Rejected(
+                            "Blocked invalid stream launcher arguments. Only LoopCast's static FFmpeg RTMP launcher is permitted."
+                        )
+                    }
+                } else if (isInternalStreamStopper) {
+                    val validStopper = arguments.size == 2 &&
+                        arguments[0] == "-c" &&
+                        arguments[1] == com.example.engine.TermuxBridge.STATIC_STREAM_STOP_PY
+                    if (!validStopper) {
+                        return ValidationResult.Rejected(
+                            "Blocked invalid stream stopper arguments."
                         )
                     }
                 } else {
